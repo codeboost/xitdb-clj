@@ -5,6 +5,8 @@ A xitdb file written by xitdb-clj can be read by the Java, TypeScript, Go and Zi
 * [Modes](#modes)
 * [Opening and creating files](#opening-and-creating-files)
 * [Keys in compat mode](#keys-in-compat-mode)
+* [Unsigned integers](#unsigned-integers)
+* [Binary data and format tags](#binary-data-and-format-tags)
 * [Counted and plain collections](#counted-and-plain-collections)
 * [Not supported](#not-supported)
 * [Upgrading from older versions](#upgrading-from-older-versions)
@@ -45,9 +47,9 @@ Passing `:mode` for an existing file also checks it against the header, for code
 
 ## Keys in compat mode
 
-In compat mode, hash map keys and hash set members must be strings, at every depth. Writing anything else throws `IllegalArgumentException` and the transaction leaves the database unchanged; values can still be any supported type. Reading with a non-string key finds nothing (`(:foo m)` is `nil`), and `dissoc` or `disj` of one does nothing. So if a lookup on a file from another language comes back `nil`, check that the key is a string, not a keyword.
+In compat mode, hash map keys and hash set members must be strings (or bytes, see [Binary data and format tags](#binary-data-and-format-tags)), at every depth. Writing anything else throws `IllegalArgumentException` and the transaction leaves the database unchanged; values can still be any supported type. Reading with a non-string key finds nothing (`(:foo m)` is `nil`), and `dissoc` or `disj` of one does nothing. So if a lookup on a file from another language comes back `nil`, check that the key is a string, not a keyword.
 
-The same rule holds for sorted map keys and sorted set members: they must be strings and are stored as their raw UTF-8 bytes, as Java's `WriteSortedMap.put(String, …)` and `WriteSortedSet.put(String)` store them. Lookups and `contains?` with a non-string key find nothing, and `dissoc` or `disj` of one does nothing. A non-string key is never present and sorts before every string, so `(subseq m > :k)` is the whole map, `(rsubseq m < :k)` is empty, and `rank` is 0. A sorted map shared with Java:
+The same rule holds for sorted map keys and sorted set members: they must be strings (or byte arrays) and are stored as their raw UTF-8 bytes, as Java's `WriteSortedMap.put(String, …)` and `WriteSortedSet.put(String)` store them. Lookups and `contains?` with a non-string key find nothing, and `dissoc` or `disj` of one does nothing. A non-string key is never present and sorts before every string, so `(subseq m > :k)` is the whole map, `(rsubseq m < :k)` is empty, and `rank` is 0. A sorted map shared with Java:
 
 ```java
 // Java
@@ -63,6 +65,20 @@ scores.put("bob", new Database.Uint(2));
 (swap! db update "scores" assoc "carol" 3)
 ```
 
+## Unsigned integers
+
+Other languages often write numbers as unsigned integers and read them with a method that refuses signed ones, such as `readUint` in Java. Clojure writes new integers as signed. An integer that replaces an unsigned one, as in `(swap! db update "age" inc)`, stays unsigned unless it is negative, so the other program can still read it. This holds for one number written over another; a whole map or vector written over an old one is new, and its integers are signed.
+
+Unsigned integers from 2^63 up read as `BigInt`, and integers in that range are written as unsigned.
+
+## Binary data and format tags
+
+Bytes that aren't valid UTF-8 read as a byte array. Untagged bytes that are valid UTF-8 always read as a string, because nothing in the file tells the two apart; use `(.getBytes s "UTF-8")` if you know they are binary. Byte arrays written by Clojure always come back as byte arrays: one that is also valid UTF-8 gets the format tag `by`. Other languages read its bytes as usual.
+
+Values with a format tag Clojure doesn't know read as a `TaggedBytes` and keep the tag when written elsewhere, see [Types](../README.md#types). Up to version 0.7.3 they read as plain strings and lost the tag; `(str v)` gives that string.
+
+In compat mode, map keys and set members can also be byte arrays or `TaggedBytes`, and sorted keys can be byte arrays. A key is found by its bytes alone: its tag plays no part, as in the other languages.
+
 ## Counted and plain collections
 
 Maps and sets written from native Clojure values are plain, not counted, so Java reads them with `ReadHashMap` and `ReadHashSet`, and `count` on them walks the whole collection. Editing an existing collection in place keeps its kind, but replacing a Java-written counted one with a native value makes it plain. Maps and sets in Clojure mode are still counted.
@@ -71,7 +87,7 @@ Maps and sets written from native Clojure values are plain, not counted, so Java
 
 Files from other languages must use the same file format as xitdb-clj, the one xitdb-java has written since 0.46.0; files in an older format are rejected.
 
-Not supported: foreign format tags on values, binary values, hashes other than SHA-1, a top-level hash map with no history, and read-only opening.
+Not supported: hashes other than SHA-1, a top-level hash map with no history, and read-only opening.
 
 ## Upgrading from older versions
 

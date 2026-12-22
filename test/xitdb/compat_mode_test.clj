@@ -886,7 +886,7 @@
               scores (ReadSortedMap. (.getCursor m "scores"))
               names  (ReadSortedSet. (.getCursor m "names"))]
           (is (= ["bob" "carol" "dave" "erin"] (java-sorted-keys scores)))
-          (is (= 3 (.readInt (.getCursor scores "bob"))))
+          (is (= 3 (.readUint (.getCursor scores "bob"))) "Java wrote it unsigned")
           (is (= 4 (.readInt (.getCursor scores "dave"))))
           (is (= 6 (.readInt (.getCursor (ReadHashMap. (.getCursor scores "erin")) "level"))))
           (is (= ["adam" "bea" "mia"] (java-sorted-keys names)))

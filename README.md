@@ -182,7 +182,8 @@ Scalar values are stored as the engine's byte arrays, integers and floats. The C
 | Clojure value | Stored as |
 |---|---|
 | string | `Bytes` |
-| integer (`long`) | `Int` |
+| integer (`long`) | `Int`, or `Uint` when it replaces one |
+| integer from 2^63 to 2^64-1 | `Uint`, read back as a `BigInt` |
 | `double` | `Float` |
 | keyword | `Bytes` with format tag `kw` |
 | boolean | `Bytes` with format tag `bl` |
@@ -190,6 +191,8 @@ Scalar values are stored as the engine's byte arrays, integers and floats. The C
 | `java.util.UUID` | `Bytes` with format tag `uu` |
 | `java.time.Instant` | `Bytes` with format tag `in` |
 | `java.util.Date` | `Bytes` with format tag `da` |
+| byte array | `Bytes`, with format tag `by` if it is valid UTF-8 |
+| `(xdb/tagged-bytes "md" "# Hi")` | `Bytes` with the given format tag |
 | `nil` | an empty slot |
 
 ```clojure
@@ -203,9 +206,13 @@ Scalar values are stored as the engine's byte arrays, integers and floats. The C
 (:ok? @db)         ;; => true
 ```
 
-Any other value type throws `IllegalArgumentException` when written, including byte arrays, big integers, and records. To store such a value, serialize it yourself into a supported type, such as a string. Records and `NaN` are also rejected as map keys and set members, including anywhere inside collection-valued keys or members, so writes throw instead of silently merging unequal keys. Convert record keys to plain maps explicitly if map identity is what you need.
+Byte arrays come back as new arrays, so compare them with `java.util.Arrays/equals`; `=` only checks identity. They can be values, but not map keys or set members in Clojure mode.
 
-Map keys can be any supported scalar or collection in Clojure mode, including `nil`; in compat mode they must be strings (see [Hashing](#hashing-and-sharing-files-with-other-languages)).
+A format tag that isn't in the table belongs to another application. Reading such a value returns a `TaggedBytes`, which keeps the tag when you write it somewhere else. `(str v)` is its text, `(:tag v)` and `(:bytes v)` are its parts, and `xdb/tagged-bytes` creates one.
+
+Any other value type throws `IllegalArgumentException` when written, including records and integers that don't fit in 64 bits. To store such a value, serialize it yourself into a supported type, such as a string. Records and `NaN` are also rejected as map keys and set members, including anywhere inside collection-valued keys or members, so writes throw instead of silently merging unequal keys. Convert record keys to plain maps explicitly if map identity is what you need.
+
+Map keys can be any supported scalar or collection in Clojure mode, including `nil`; in compat mode they must be strings or byte arrays (see [Hashing](#hashing-and-sharing-files-with-other-languages)).
 
 ## Reading Lazily
 
@@ -286,6 +293,23 @@ This time, after reading `:fruits`, we call `freeze!` on it. This tells xitdb th
 `freeze!` is not an expensive copy; the frozen vector still shares its first three elements with `:food` on disk, just like structural sharing between in-memory Clojure vectors. It only exists because the default is the opposite of Clojure's: in Clojure you opt *in* to temporary mutability with transients, whereas inside a xitdb transaction you opt *out* of it. `freeze!` throws if called outside a transaction.
 
 The same applies to data created earlier in the same transaction, which is the case the Java README shows with its "big cities" example: `(assoc moment :big-cities [...])` followed by `(assoc moment :cities (:big-cities moment))` shares one mutable vector until you `freeze!` it.
+
+## Editing Linked Lists
+
+A Clojure list is stored as a linked list, a B-tree in which inserting, slicing and joining all take O(log n). Clojure has no functions for these, so the `xitdb.linked` namespace adds them. They work inside a transaction and, like `assoc` there, change the list in place:
+
+```clojure
+(require '[xitdb.linked :as xlinked])
+
+(reset! db {:queue '("a" "b" "c") :backlog '("x" "y")})
+
+(swap! db update :queue xlinked/insert 1 "new")  ;; ("a" "new" "b" "c")
+(swap! db update :queue xlinked/slice 1 3)       ;; ("new" "b"), like subvec
+(swap! db (fn [moment]                           ;; ("new" "b" "x" "y")
+            (update moment :queue xlinked/join (:backlog moment))))
+```
+
+Joining two lists of the same database copies nothing, however long they are: the result shares its storage with both. `join` freezes what the transaction has written so far, so `:backlog` stays as it was when `:queue` changes afterwards. It also accepts a vector or any other sequential collection, whose elements it appends one by one.
 
 ## Cursors
 

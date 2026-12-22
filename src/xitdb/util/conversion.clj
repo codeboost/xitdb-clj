@@ -3,6 +3,7 @@
     [xitdb.common :as common]
     [xitdb.util.db-context :as db-context]
     [xitdb.util.key-hash :as key-hash]
+    [xitdb.util.raw-bytes :as raw-bytes]
     [xitdb.util.sorted-key :as sorted-key]
     [xitdb.util.validation :as validation])
   (:import
@@ -10,10 +11,11 @@
     [java.nio.charset StandardCharsets]
     [java.security MessageDigest]
     [io.github.radarroark.xitdb
-     Database Database$Bytes Database$Float Database$Int Database$HashFunction Hasher
+     Database Database$Bytes Database$Float Database$HashFunction Database$Int Database$Uint Hasher
      ReadArrayList ReadCursor ReadHashMap ReadHashSet ReadLinkedArrayList ReadSortedMap ReadSortedSet
      Slot Slotted Tag WriteArrayList WriteCountedHashMap WriteCountedHashSet WriteCursor
-     WriteHashMap WriteHashSet WriteLinkedArrayList WriteSortedMap WriteSortedSet]))
+     WriteHashMap WriteHashSet WriteLinkedArrayList WriteSortedMap WriteSortedSet]
+    [xitdb.util.raw_bytes TaggedBytes]))
 
 (defn xit-tag->keyword
   "Converts a XitDB Tag enum to a corresponding Clojure keyword."
@@ -58,6 +60,7 @@
    :uuid        "uu"
    :inst        "in"
    :date        "da"
+   :bytes       "by"
    :string      "st"})
 
 (def true-str "#t")
@@ -88,13 +91,24 @@
   [^Database jdb]
   (= key-hash-format-id (.hashId (.-header jdb))))
 
+(defn- raw-key-bytes
+  "The bytes a hash map key or set member `v` hashes as in a compat file, or nil
+  when such a file cannot hold it. Other languages hash the bytes of a key and
+  not its format tag."
+  ^bytes [v]
+  (cond
+    (string? v)               (.getBytes ^String v StandardCharsets/UTF_8)
+    (bytes? v)                v
+    (instance? TaggedBytes v) (.-bytes ^TaggedBytes v)))
+
 (defn db-key-hash
   "Returns the stable hash of key `v`, using an independent engine digest.
 
   The file's header picks the hashing. A file that is not clj1 (see
   `clojure-key-hashing?`) hashes a string as its raw UTF-8 bytes, as the Java
-  library's `put(String)` does, and throws IllegalArgumentException for
-  everything else, since other languages could not look such a key up.
+  library's `put(String)` does, and a byte array or TaggedBytes as its bytes. It
+  throws IllegalArgumentException for everything else, since other languages could
+  not look such a key up.
 
   In a clj1 file, nil hashes to all-zero bytes. Collections and doubles use the
   canonical encoding in `xitdb.util.key-hash`, which is type-aware and independent
@@ -104,10 +118,10 @@
   ^bytes [^Database jdb v]
   (cond
     (not (clojure-key-hashing? jdb))
-    (if (string? v)
-      (.hash jdb (.getBytes ^String v "UTF-8"))
+    (if-let [raw (raw-key-bytes v)]
+      (.hash jdb ^bytes raw)
       (throw (IllegalArgumentException.
-               (str "Compat mode only supports string map keys and set members, got: "
+               (str "Compat mode only supports string and byte array map keys and set members, got: "
                     (pr-str (type v))))))
 
     (nil? v)
@@ -130,60 +144,104 @@
 
 (defn db-lookup-hash
   "The hash for reading or removing key `v`, or nil when the file cannot hold it.
-  Only a non-string key in a compat file gives nil, so those lookups find nothing
-  and those removals do nothing. In a clj1 file this is exactly `db-key-hash`,
-  including its IllegalArgumentException for unsupported types."
+  Only a key that is neither a string nor bytes gives nil, in a compat file, so
+  those lookups find nothing and those removals do nothing. In a clj1 file this is
+  exactly `db-key-hash`, including its IllegalArgumentException for unsupported
+  types."
   ^bytes [^Database jdb v]
-  (when (or (string? v) (clojure-key-hashing? jdb))
+  (when (or (raw-key-bytes v) (clojure-key-hashing? jdb))
     (db-key-hash jdb v)))
 
 (defn db-sorted-key-encode
   "Returns the bytes sorted-map key or sorted-set member `v` is stored under.
 
   A file that is not clj1 (see `clojure-key-hashing?`) stores a string as its raw
-  UTF-8 bytes, as the Java library's `WriteSortedMap.put(String)` does, and throws
-  IllegalArgumentException for everything else. Raw and tagged strings sort the
-  same way, since the codec's string tag is one constant leading byte.
+  UTF-8 bytes, as the Java library's `WriteSortedMap.put(String)` does, and a byte
+  array as it is. It throws IllegalArgumentException for everything else. Raw and
+  tagged strings sort the same way, since the codec's string tag is one constant leading byte.
 
   A clj1 file uses the order-preserving codec of `sorted-key/encode-key`."
   ^bytes [^Database jdb v]
   (if (clojure-key-hashing? jdb)
     (sorted-key/encode-key v)
-    (if (string? v)
-      (.getBytes ^String v "UTF-8")
-      (throw (IllegalArgumentException.
-               (str "Compat mode only supports string sorted map keys and sorted set members, got: "
-                    (pr-str (type v))))))))
+    (or (sorted-key/compat-sort-bytes v)
+        (throw (IllegalArgumentException.
+                 (str "Compat mode only supports string and byte array sorted map keys and sorted set members, got: "
+                      (pr-str (type v))))))))
 
 (defn db-sorted-key-lookup
   "The bytes for reading or removing sorted key `v`, or nil when the file cannot
-  hold it. Only a non-string key in a compat file gives nil, so those lookups
-  find nothing and those removals do nothing, as with `db-lookup-hash`. In a clj1
-  file this is exactly `db-sorted-key-encode`, including its exceptions."
+  hold it. Only a key that is neither a string nor a byte array gives nil, in a
+  compat file, so those lookups find nothing and those removals do nothing, as with
+  `db-lookup-hash`. In a clj1 file this is exactly `db-sorted-key-encode`, including its exceptions."
   ^bytes [^Database jdb v]
-  (when (or (string? v) (clojure-key-hashing? jdb))
+  (when (or (sorted-key/compat-sort-bytes v) (clojure-key-hashing? jdb))
     (db-sorted-key-encode jdb v)))
 
 (defn db-sorted-comparator
   "The comparator matching the on-disk order of sorted keys in `jdb`:
   `sorted-key/key-comparator` in a clj1 file, `sorted-key/compat-key-comparator`
-  otherwise, under which a non-string key sorts before every string."
+  otherwise, under which a key the file cannot hold sorts before the others."
   ^java.util.Comparator [^Database jdb]
   (if (clojure-key-hashing? jdb)
     sorted-key/key-comparator
     sorted-key/compat-key-comparator))
 
 (defn db-sorted-key-decode
-  "Turns stored sorted key bytes back into the key: a UTF-8 string in a compat
-  file, `sorted-key/decode-key` in a clj1 file."
+  "Turns stored sorted key bytes back into the key: `sorted-key/decode-key` in a
+  clj1 file. In a compat file, a string, or the byte array itself when it is not
+  valid UTF-8."
   [^Database jdb ^bytes ba]
   (if (clojure-key-hashing? jdb)
     (sorted-key/decode-key ba)
-    (String. ba "UTF-8")))
+    (raw-bytes/string-or-bytes ba)))
+
+(def ^:private ^BigInteger uint-limit
+  "One more than the largest integer a UINT slot holds, 2^64."
+  (.shiftLeft BigInteger/ONE 64))
+
+(defn- integer->data
+  "The engine value for integer `v`. Integers are stored signed, except where
+  that would change what another language wrote or could not hold the value:
+  a non-negative integer stays unsigned when `keep-uint?` is true, and one from
+  2^63 up to 2^64-1 is always unsigned. The latter is passed as a ready slot,
+  since the engine's `Uint` only takes a non-negative long."
+  [v keep-uint?]
+  (cond
+    (<= Long/MIN_VALUE v Long/MAX_VALUE)
+    (let [n (long v)]
+      (if (and keep-uint? (not (neg? n)))
+        (Database$Uint. n)
+        (Database$Int. n)))
+
+    (and (pos? v) (< v uint-limit))
+    (Slot. (.longValue (biginteger v)) Tag/UINT)
+
+    :else
+    (throw (IllegalArgumentException.
+             (str "Integer out of range: " v
+                  ". xitdb stores integers from -2^63 to 2^64-1.")))))
+
+(defn read-uint
+  "Reads the UINT at `cursor`: a long, or a BigInt from 2^63 up."
+  [^ReadCursor cursor]
+  (let [n (.value (.slot cursor))]
+    (if (neg? n)
+      (bigint (.add (biginteger n) uint-limit))
+      n)))
+
+(defn- bytes->data
+  "The engine value for byte array `ba`. Bytes read back as a string when they
+  are valid UTF-8, since nothing else tells the two apart, so such an array gets
+  a format tag that does. Other arrays need none and are stored untagged."
+  [^bytes ba]
+  (if (raw-bytes/utf8-string ba)
+    (Database$Bytes. ba (raw-bytes/tag->bytes (fmt-tag-value :bytes)))
+    (Database$Bytes. ba)))
 
 (defn ^Slot primitive-for
   "Converts a Clojure primitive value to its corresponding XitDB representation.
-  Handles strings, keywords, integers, booleans, and floats.
+  Handles strings, keywords, integers, booleans, floats and byte arrays.
   Throws an IllegalArgumentException for unsupported types."
   [v]
   (cond
@@ -198,7 +256,7 @@
     (database-bytes (keyname v) (fmt-tag-value :keyword))
 
     (integer? v)
-    (Database$Int. v)
+    (integer->data v false)
 
     (boolean? v)
     (database-bytes (if v true-str false-str) (fmt-tag-value :boolean))
@@ -217,6 +275,12 @@
 
     (instance? java.util.Date v)
     (database-bytes (str (.toInstant ^java.util.Date v)) (fmt-tag-value :date))
+
+    (bytes? v)
+    (bytes->data v)
+
+    (instance? TaggedBytes v)
+    (Database$Bytes. ^bytes (.-bytes ^TaggedBytes v) (raw-bytes/tag->bytes (.-tag ^TaggedBytes v)))
 
     :else
     (throw (IllegalArgumentException. (str "Unsupported type: " (type v) v)))))
@@ -253,7 +317,7 @@
     (instance? ReadSortedMap v) (.-db ^ReadCursor (.-cursor ^ReadSortedMap v))
     (instance? ReadSortedSet v) (.-db ^ReadCursor (.-cursor ^ReadSortedSet v))))
 
-(defn- ^Slot slot-of!
+(defn ^Slot slot-of!
   "The slot of Slotted `v`, for writing through `cursor`. A slot is an offset
   into the storage of the database it was read from, so it is only meaningful
   in that same database; anything else is refused before it can be committed."
@@ -271,6 +335,10 @@
   Handles WriteArrayList and WriteHashMap instances directly.
   Recursively processes Clojure maps and collections.
   Falls back to primitive conversion for other types.
+
+  An integer that replaces an unsigned one stays unsigned while it is not
+  negative. Other languages write unsigned integers and read them with a method
+  that refuses signed ones, so updating one with `inc` must not change its kind.
 
   Branch order matters. XITDB* wrapper types are also `map?`/`set?`/
   `sequential?`, so they are unwrapped to the underlying Slotted first or they
@@ -330,6 +398,9 @@
     (do
       (.write cursor nil)
       (.slot (coll->ArrayListCursor! cursor v)))
+
+    (integer? v)
+    (integer->data v (= Tag/UINT (some-> cursor .slot .tag)))
 
     :else
     (primitive-for v)))
@@ -478,18 +549,23 @@
     (.-cursor whm)))
 
 (defn read-bytes-with-format-tag
-  "Reads a `BYTES` value (as a string) at `cursor` and converts it to a Clojure type.
+  "Reads a `BYTES` value at `cursor` and converts it to a Clojure type.
   Checks the `formatTag` at cursor to determine the type encoded in the bytes object and
   converts the value to the respective Clojure type (eg. keyword, boolean, instant, date).
   Supported types are in the global constant `fmt-tag-value`.
-  If there is no format tag (or it is unknown), returns the value as a string.
-  The value and the format tag are decoded as UTF-8, the encoding they are
-  written in, never with the JVM default charset."
+  Without a format tag, returns a string, or a byte array when the value is not
+  valid UTF-8. A tag that is not in `fmt-tag-value` belongs to another
+  application, so the value comes back as a TaggedBytes that keeps it.
+  Text is decoded as UTF-8, the encoding it is written in, never with the JVM
+  default charset."
   [^ReadCursor cursor]
   (let [bytes-obj (.readBytesObject cursor nil)
-        str       (String. ^bytes (.value bytes-obj) StandardCharsets/UTF_8)
-        fmt-tag   (some-> ^bytes (.formatTag bytes-obj) (String. StandardCharsets/UTF_8))]
+        value     ^bytes (.value bytes-obj)
+        fmt-tag   (some-> (.formatTag bytes-obj) raw-bytes/bytes->tag)
+        str       (when fmt-tag (String. value StandardCharsets/UTF_8))]
     (cond
+      (nil? fmt-tag)
+      (raw-bytes/string-or-bytes value)
 
       (= fmt-tag (fmt-tag-value :keyword))
       (keyword str)
@@ -513,8 +589,14 @@
       (java.util.Date/from
         (java.time.Instant/parse str))
 
+      (= fmt-tag (fmt-tag-value :bytes))
+      value
+
+      (= fmt-tag (fmt-tag-value :string))
+      str
+
       :else
-      str)))
+      (raw-bytes/tagged-bytes fmt-tag value))))
 
 (defn map-write-cursor
   "Gets a write cursor for the specified key in a WriteHashMap.
