@@ -3,6 +3,7 @@
     [xitdb.common :as common]
     [xitdb.util.conversion :as conversion]
     [xitdb.util.db-context :as db-context]
+    [xitdb.util.raw-bytes :as raw-bytes]
     [xitdb.xitdb-types :as xtypes])
   (:import
     [io.github.radarroark.xitdb
@@ -24,6 +25,16 @@
 
 ;; Avoid extra require in your ns
 (def materialize common/materialize)
+
+(defn tagged-bytes
+  "Returns a value that is stored as bytes with format tag `tag`, for data whose
+  tag belongs to another application. `tag` is a string of two single-byte
+  characters and `v` a string (stored as UTF-8) or a byte array.
+  Such values are also what reading a tag xitdb-clj doesn't know returns. They
+  compare by value, `(:tag x)` and `(:bytes x)` give the parts, and `(str x)` the
+  bytes decoded as UTF-8."
+  [tag v]
+  (raw-bytes/tagged-bytes tag v))
 
 ;; Header ID of files created in compat mode. Foreign libraries default to ID 0,
 ;; but so did old unversioned Clojure files; this ID keeps the files xitdb-clj
@@ -310,9 +321,10 @@
     Files xitdb-clj creates are in this mode unless asked otherwise, with header
     ID clj1.
   - Compat mode shares files with other languages, and every file whose header
-    is not clj1 is in it. A string key hashes as its raw UTF-8 bytes; writing any
-    other key or set member throws IllegalArgumentException, reading one finds
-    nothing and removing one does nothing. Native maps and sets are written plain
+    is not clj1 is in it. A string key hashes as its raw UTF-8 bytes, and a
+    byte array as its bytes; writing any other key or set member throws
+    IllegalArgumentException, reading one finds nothing and removing one does
+    nothing. Native maps and sets are written plain
     rather than counted, so other languages can read them with their plain hash
     map and set types, and `count` on them walks the collection.
 

@@ -284,18 +284,20 @@
     (compare [_ a b]
       (java.util.Arrays/compareUnsigned (encode-key a) (encode-key b)))))
 
-(defn- compat-sort-bytes
-  "UTF-8 bytes of string `k`, or nil for any other key."
+(defn compat-sort-bytes
+  "The bytes a compat file stores sorted key `k` as: UTF-8 for a string and a byte
+  array as it is. Nil for any other key, which such a file cannot hold."
   ^bytes [k]
-  (when (string? k)
-    (.getBytes ^String k StandardCharsets/UTF_8)))
+  (cond
+    (string? k) (.getBytes ^String k StandardCharsets/UTF_8)
+    (bytes? k)  k))
 
 (def compat-key-comparator
-  "The ordering of sorted keys in a compat file, where only strings are stored
-  (as raw UTF-8). Two strings compare by `Arrays.compareUnsigned` over their
-  UTF-8 bytes, the engine's on-disk order and the same order `key-comparator`
-  gives strings. A non-string key is never present and sorts before every
-  string; two non-strings keep the order `key-comparator` gives them, so a
+  "The ordering of sorted keys in a compat file, where only strings (as raw UTF-8)
+  and byte arrays are stored. They compare by `Arrays.compareUnsigned` over their
+  bytes, the engine's on-disk order and the same order `key-comparator` gives
+  strings. Any other key is never present and sorts before those; two such keys
+  keep the order `key-comparator` gives them, so a
   materialized collection whose keys are transformed in memory (say to
   keywords) still holds every entry."
   (reify java.util.Comparator

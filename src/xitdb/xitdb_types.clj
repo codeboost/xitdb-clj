@@ -25,7 +25,7 @@
       (conversion/read-bytes-with-format-tag cursor)
 
       (= value-tag Tag/UINT)
-      (.readUint cursor)
+      (conversion/read-uint cursor)
 
       (= value-tag Tag/INT)
       (.readInt cursor)
